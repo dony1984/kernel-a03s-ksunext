@@ -152,6 +152,38 @@ jobs:
             exit 1
           fi
 
+      - name: Hide KernelSU struct seccomp change from modversions
+        if: ${{ inputs.with_ksu }}
+        run: |
+          # KernelSU Next menambah field filter_count ke struct seccomp. Teks struct yang
+          # berubah mengubah CRC simbol (modversions) sehingga modul vendor ditolak.
+          # Field disisipkan lebih dulu, disembunyikan dari genksyms; tata letak memori
+          # tidak berubah karena field 4 byte itu menempati padding setelah "int mode;".
+          cd "$KDIR"
+          python3 - <<'PY'
+          import re, sys
+          p = 'include/linux/seccomp.h'
+          s = open(p).read()
+          if 'filter_count' in s:
+              print('filter_count sudah ada di seccomp.h, tidak diubah')
+              sys.exit(0)
+          done = False
+          for m in re.finditer(r'struct seccomp \{\n(.*?)\n\};', s, re.S):
+              body = m.group(1)
+              if 'int mode;' in body:
+                  new = body.replace('int mode;', 'int mode;\n#ifndef __GENKSYMS__\n\tatomic_t filter_count;\n#endif', 1)
+                  s = s[:m.start(1)] + new + s[m.end(1):]
+                  done = True
+                  break
+          if not done:
+              print('::error::struct seccomp (dengan int mode) tidak ditemukan di include/linux/seccomp.h')
+              sys.exit(1)
+          open(p, 'w').write(s)
+          print('filter_count disisipkan (disembunyikan dari genksyms)')
+          PY
+          echo "--- struct seccomp sekarang ---"
+          sed -n '/^struct seccomp {/,/^};/p' include/linux/seccomp.h
+
       - name: Compile kernel
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -302,6 +334,7 @@ jobs:
           fi
 
           ls -lh out/arch/arm64/boot/
+          echo "Jumlah baris 'patching struct seccomp' di build.log (harus 0): $(grep -c 'patching struct seccomp' build.log || true)"
           REL=$(cat out/include/config/kernel.release)
           echo "kernel.release: $REL"
           if [ -n "$LOCALVERSION_STR" ]; then
@@ -318,6 +351,7 @@ jobs:
           cd "$KDIR" 2>/dev/null || exit 0
           cp out/arch/arm64/boot/Image* "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
           cp out/.config "$GITHUB_WORKSPACE/result/config_used" 2>/dev/null || true
+          cp out/Module.symvers "$GITHUB_WORKSPACE/result/Module.symvers" 2>/dev/null || true
           cp out/.config.defconfig_asli "$GITHUB_WORKSPACE/result/config_defconfig_asli" 2>/dev/null || true
           cp out/include/config/kernel.release "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
           cp build.log "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
