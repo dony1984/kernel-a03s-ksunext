@@ -24,7 +24,11 @@ on:
         required: true
         default: "Module.symvers.baseline"
       susfs_spoof_uname:
-        description: "Aktifkan fitur SUSFS spoof uname. Default mati; hook newuname sudah dipasang dengan aman"
+        description: "Aktifkan fitur SUSFS spoof uname. Default mati karena hook-nya gagal dikompilasi di kernel/sys.c"
+        type: boolean
+        default: false
+      susfs_extra_features:
+        description: "Aktifkan fitur SUSFS tambahan (open redirect, sus map, spoof cmdline). Default mati sampai inti terbukti stabil"
         type: boolean
         default: false
       allow_crc_change:
@@ -169,81 +173,118 @@ jobs:
             exit 1
           fi
 
-      - name: Patch SUSFS hook points (kompatibel kernel 4.19)
+      - name: Pasang hook SUSFS di tempat yang benar
         run: |
+          # Kbuild fork menyisipkan hook SUSFS dengan sed yang salah tempat di source ini:
+          #  - fs/stat.c: hook jatuh SETELAH penutup fungsi (di luar fungsi) -> syntax error
+          #  - kernel/sys.c: hook masuk ke 4 fungsi, hanya newuname yang benar -> type error
+          #  - fs/proc/cmdline.c: hook jatuh SESUDAH seq_printf (cmdline asli ikut bocor)
+          # Hook dipasang lebih dulu di tempat yang benar; Kbuild melihat kata kuncinya
+          # sudah ada dan melewati penyisipannya sendiri.
           cd "$KDIR"
           python3 - <<'PY'
-          from pathlib import Path
           import re, sys
 
-          # generic_fillattr: deklarasi di file scope, pemanggilan tetap di dalam fungsi.
-          p = Path("fs/stat.c")
-          s = p.read_text()
-          hook_decl = "#ifdef CONFIG_KSU\nextern void (*susfs_kstat_hook)(struct inode *inode, struct kstat *stat);\n#endif\n\n"
-          if "susfs_kstat_hook" not in s:
-              fn = "void generic_fillattr(struct inode *inode, struct kstat *stat)\n{"
-              if s.count(fn) != 1:
-                  sys.exit("ERROR: definisi generic_fillattr tidak ditemukan secara unik")
-              s = s.replace(fn, hook_decl + fn, 1)
-              anchor = "\tif (IS_AUTOMOUNT(inode))\n\t\tstat->attributes |= STATX_ATTR_AUTOMOUNT;\n}"
-              if s.count(anchor) != 1:
-                  sys.exit("ERROR: akhir generic_fillattr tidak cocok; stat.c tidak diubah lebih lanjut")
-              call = ("\tif (IS_AUTOMOUNT(inode))\n\t\tstat->attributes |= STATX_ATTR_AUTOMOUNT;\n"
-                      "#ifdef CONFIG_KSU\n"
-                      "\tif (unlikely(susfs_kstat_hook))\n"
-                      "\t\tsusfs_kstat_hook(inode, stat);\n"
-                      "#endif\n}")
-              s = s.replace(anchor, call, 1)
-              p.write_text(s)
-              print("OK: susfs_kstat_hook dipasang di dalam generic_fillattr")
-          else:
-              if "susfs_kstat_hook(inode, stat);" not in s:
-                  sys.exit("ERROR: ditemukan deklarasi/referensi kstat parsial; periksa fs/stat.c")
-              print("INFO: susfs_kstat_hook sudah ada; tidak disisipkan ulang")
+          def read(p):
+              return open(p, errors='ignore').read()
 
-          # uname hook hanya berlaku untuk struct new_utsname di syscall newuname.
-          p = Path("kernel/sys.c")
-          s = p.read_text()
-          if "susfs_uname_hook" not in s:
-              fn = "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)"
-              if s.count(fn) != 1:
-                  sys.exit("ERROR: syscall newuname tidak ditemukan secara unik")
-              decl = "#ifdef CONFIG_KSU\nextern void (*susfs_uname_hook)(struct new_utsname *tmp);\n#endif\n\n"
-              s = s.replace(fn, decl + fn, 1)
-              start = s.index(fn)
-              end = s.find("\n}", start)
-              if end < 0:
-                  sys.exit("ERROR: batas fungsi newuname tidak ditemukan")
-              body = s[start:end]
-              anchor = "\tup_read(&uts_sem);"
-              if body.count(anchor) != 1:
-                  sys.exit("ERROR: titik up_read di newuname tidak cocok")
-              body = body.replace(anchor, anchor +
-                  "\n#ifdef CONFIG_KSU\n"
-                  "\tif (unlikely(susfs_uname_hook))\n"
-                  "\t\tsusfs_uname_hook(&tmp);\n"
-                  "#endif", 1)
-              s = s[:start] + body + s[end:]
-              p.write_text(s)
-              print("OK: susfs_uname_hook hanya dipasang di newuname")
-          else:
-              if s.count("susfs_uname_hook(&tmp);") != 1:
-                  sys.exit("ERROR: hook uname sudah ada tetapi jumlah/lokasinya tidak aman")
-              print("INFO: susfs_uname_hook sudah ada; tidak disisipkan ulang")
+          def write(p, s):
+              open(p, 'w').write(s)
 
-          # Guard: pastikan kedua pemanggilan berada di fungsi yang dimaksud.
-          stat = Path("fs/stat.c").read_text()
-          sysc = Path("kernel/sys.c").read_text()
-          a = stat.index("void generic_fillattr(")
-          b = stat.index("EXPORT_SYMBOL(generic_fillattr)", a)
-          if "susfs_kstat_hook(inode, stat);" not in stat[a:b]:
-              sys.exit("ERROR: pemanggilan kstat berada di luar generic_fillattr")
-          a = sysc.index("SYSCALL_DEFINE1(newuname,")
-          b = sysc.find("\n}", a)
-          if "susfs_uname_hook(&tmp);" not in sysc[a:b]:
-              sys.exit("ERROR: pemanggilan uname tidak berada di newuname")
-          print("VERIFIED: lokasi hook SUSFS aman untuk proses Kbuild")
+          errors = []
+
+          # ---------- fs/stat.c : hook di akhir generic_fillattr, extern di tingkat file ----------
+          p = 'fs/stat.c'
+          s = read(p)
+          if 'susfs_kstat_hook' in s:
+              print(p, ': sudah ada susfs_kstat_hook, tidak diubah')
+          else:
+              m = re.search(r'(void generic_fillattr\(struct inode \*inode, struct kstat \*stat\)\n\{\n.*?\n)(\}\n)', s, re.S)
+              if not m:
+                  errors.append('generic_fillattr tidak ditemukan di fs/stat.c')
+              else:
+                  hook = ('#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+                          '\tif (unlikely(susfs_kstat_hook))\n'
+                          '\t\tsusfs_kstat_hook(inode, stat);\n'
+                          '#endif\n')
+                  s = s[:m.end(1)] + hook + s[m.start(2):]
+                  decl = ('#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+                          'extern void (*susfs_kstat_hook)(struct inode *inode, struct kstat *stat);\n'
+                          '#endif\n\n')
+                  i = s.index('void generic_fillattr(struct inode *inode, struct kstat *stat)\n')
+                  # sisipkan sebelum komentar kernel-doc yang mendahului fungsi, bila ada
+                  j = s.rfind('/**', 0, i)
+                  k = i if (j == -1 or '*/' not in s[j:i] or s[j:i].count('/**') > 1) else j
+                  if j != -1 and s.find('*/', j) != -1 and s.find('*/', j) < i and s[s.find('*/', j)+2:i].strip() == '':
+                      k = j
+                  s = s[:k] + decl + s[k:]
+                  write(p, s)
+                  print(p, ': hook kstat dipasang di dalam generic_fillattr')
+
+          # ---------- kernel/sys.c : hook hanya di newuname ----------
+          p = 'kernel/sys.c'
+          s = read(p)
+          if 'susfs_uname_hook' in s:
+              print(p, ': sudah ada susfs_uname_hook, tidak diubah')
+          else:
+              m = re.search(r'SYSCALL_DEFINE1\(newuname, struct new_utsname __user \*, name\)\n\{\n(.*?)\n\}\n', s, re.S)
+              if not m:
+                  errors.append('SYSCALL_DEFINE1(newuname) tidak ditemukan di kernel/sys.c')
+              else:
+                  body = m.group(1)
+                  if 'struct new_utsname tmp;' not in body or '\tup_read(&uts_sem);\n' not in body:
+                      errors.append('badan newuname tidak sesuai dugaan (tmp / up_read)')
+                  else:
+                      hook = ('\tup_read(&uts_sem);\n'
+                              '#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n'
+                              '\tif (unlikely(susfs_uname_hook))\n'
+                              '\t\tsusfs_uname_hook(&tmp);\n'
+                              '#endif\n')
+                      nb = body.replace('\tup_read(&uts_sem);\n', hook, 1)
+                      s = s[:m.start(1)] + nb + s[m.end(1):]
+                      decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n'
+                              'extern void (*susfs_uname_hook)(struct new_utsname *tmp);\n'
+                              '#endif\n\n')
+                      i = s.index('SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n')
+                      s = s[:i] + decl + s[i:]
+                      write(p, s)
+                      print(p, ': hook uname dipasang hanya di newuname')
+
+          # ---------- fs/proc/cmdline.c : hook SEBELUM seq_printf ----------
+          p = 'fs/proc/cmdline.c'
+          s = read(p)
+          if 'susfs_cmdline_hook' in s:
+              print(p, ': sudah ada susfs_cmdline_hook, tidak diubah')
+          else:
+              m = re.search(r'static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\n\{\n(.*?)\n\}\n', s, re.S)
+              line = '\tseq_printf(m, "%s\\n", saved_command_line);\n'
+              if not m or line not in m.group(1) + '\n':
+                  print('::warning::cmdline_proc_show tidak sesuai dugaan; hook cmdline dilewati (fitur spoof cmdline tidak akan berfungsi)')
+              else:
+                  hook = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                          '\tif (unlikely(susfs_cmdline_hook)) {\n'
+                          '\t\tsusfs_cmdline_hook(m);\n'
+                          '\t\treturn 0;\n'
+                          '\t}\n'
+                          '#endif\n')
+                  body = m.group(1) + '\n'
+                  nb = body.replace(line, hook + line, 1)[:-1]
+                  s = s[:m.start(1)] + nb + s[m.end(1):]
+                  decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                          'extern void (*susfs_cmdline_hook)(struct seq_file *m);\n'
+                          '#endif\n\n')
+                  i = s.index('static int cmdline_proc_show(struct seq_file *m, void *v)\n')
+                  s = s[:i] + decl + s[i:]
+                  write(p, s)
+                  print(p, ': hook cmdline dipasang sebelum seq_printf')
+
+          if errors:
+              for e in errors:
+                  print('::error::' + e)
+              sys.exit(1)
           PY
+          echo "--- bukti: jumlah susfs_uname_hook di sys.c (harus 3 baris: extern, if, panggilan) ---"
+          grep -c "susfs_uname_hook" kernel/sys.c
 
       - name: Diagnostik hook SUSFS di source
         run: |
@@ -297,6 +338,7 @@ jobs:
           SYMBASE: ${{ inputs.symvers_baseline }}
           ALLOW_CRC: ${{ inputs.allow_crc_change }}
           SPOOF_UNAME: ${{ inputs.susfs_spoof_uname }}
+          SUSFS_EXTRA: ${{ inputs.susfs_extra_features }}
         run: |
           cd "$KDIR"
           rm -rf out
@@ -337,11 +379,18 @@ jobs:
             fi
           fi
 
-          SUSFS_OPTS="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP"
+          # Inti: hide mount, kstat, try_umount, sembunyikan simbol. Opsi lain default MATI.
+          SUSFS_ON="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_ENABLE_LOG"
+          SUSFS_OFF="KSU_SUSFS_SUS_PATH"
           if [ "$SPOOF_UNAME" = "true" ]; then
-            SUSFS_OPTS="$SUSFS_OPTS KSU_SUSFS_SPOOF_UNAME"
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_SPOOF_UNAME"
           else
-            "${CFG[@]}" -d KSU_SUSFS_SPOOF_UNAME
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_SPOOF_UNAME"
+          fi
+          if [ "$SUSFS_EXTRA" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG"
           fi
           if [ "$SUSFS" = "true" ]; then
             if [ "$WITH_KSU" != "true" ]; then
@@ -349,11 +398,16 @@ jobs:
               exit 1
             fi
             "${CFG[@]}" -d KSU_KPROBES_HOOK -d KSU_DEBUG
-            for o in $SUSFS_OPTS; do
+            for o in $SUSFS_ON; do
               if grep -rqE "^config $o\\b" --include='Kconfig*' drivers/kernelsu/; then
                 "${CFG[@]}" -e "$o"
               else
                 echo "::warning::$o tidak ada di Kconfig KernelSU ini, dilewati"
+              fi
+            done
+            for o in $SUSFS_OFF; do
+              if grep -rqE "^config $o\\b" --include='Kconfig*' drivers/kernelsu/; then
+                "${CFG[@]}" -d "$o"
               fi
             done
           fi
