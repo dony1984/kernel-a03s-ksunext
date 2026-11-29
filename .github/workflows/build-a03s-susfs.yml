@@ -436,6 +436,29 @@ jobs:
             esac
           fi
 
+      - name: Diagnostik setelah compile gagal
+        if: failure()
+        run: |
+          cd "$KDIR" || exit 0
+          echo "=== Baris KSU_NEXT / susfs di build.log ==="
+          grep -n "KSU_NEXT\|susfs" build.log | head -n 60 || true
+          echo
+          echo "=== fs/stat.c baris 30-80 ==="
+          sed -n '30,80p' fs/stat.c || true
+          echo
+          echo "=== konteks susfs di fs/stat.c ==="
+          grep -n -B4 -A6 "susfs" fs/stat.c | head -n 80 || true
+          echo
+          echo "=== konteks susfs_uname_hook di kernel/sys.c ==="
+          grep -n -B12 -A5 "susfs_uname_hook" kernel/sys.c | head -n 80 || true
+          echo
+          echo "=== Kbuild KernelSU: bagian yang menyentuh susfs / mem-patch source ==="
+          grep -n "susfs\|sed -i\|patching\|KSU_NEXT" drivers/kernelsu/Kbuild | head -n 120 || true
+          echo
+          echo "=== isi folder susfs dan penyebutan hook ==="
+          ls drivers/kernelsu/susfs 2>/dev/null | head -n 40 || true
+          grep -rn "susfs_kstat_hook\|susfs_uname_hook" drivers/kernelsu 2>/dev/null | head -n 30 || true
+
       - name: Collect results
         if: always()
         run: |
@@ -446,6 +469,16 @@ jobs:
           cp out/Module.symvers "$GITHUB_WORKSPACE/result/Module.symvers" 2>/dev/null || true
           cp "$GITHUB_WORKSPACE/crc_report.txt" "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
           cp "$GITHUB_WORKSPACE/ksu_info.txt" "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+
+          # Berkas debug (kecil) supaya bisa diunggah langsung untuk dianalisis
+          D="$GITHUB_WORKSPACE/result/debug"
+          mkdir -p "$D"
+          cp -L drivers/kernelsu/Kbuild "$D/Kbuild" 2>/dev/null || true
+          cp -L drivers/kernelsu/Kconfig "$D/Kconfig" 2>/dev/null || true
+          cp -rL drivers/kernelsu/susfs "$D/susfs" 2>/dev/null || true
+          cp fs/stat.c "$D/stat.c.setelah_build" 2>/dev/null || true
+          cp kernel/sys.c "$D/sys.c.setelah_build" 2>/dev/null || true
+          ls -la drivers/kernelsu/ > "$D/ls_drivers_kernelsu.txt" 2>/dev/null || true
           cp out/.config.defconfig_asli "$GITHUB_WORKSPACE/result/config_defconfig_asli" 2>/dev/null || true
           cp out/include/config/kernel.release "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
           cp build.log "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
