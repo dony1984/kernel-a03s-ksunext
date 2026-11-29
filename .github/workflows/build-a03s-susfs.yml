@@ -24,7 +24,7 @@ on:
         required: true
         default: "Module.symvers.baseline"
       susfs_spoof_uname:
-        description: "Aktifkan fitur SUSFS spoof uname. Default mati karena hook-nya gagal dikompilasi di kernel/sys.c"
+        description: "Aktifkan fitur SUSFS spoof uname. Default mati; hook newuname sudah dipasang dengan aman"
         type: boolean
         default: false
       allow_crc_change:
@@ -168,6 +168,82 @@ jobs:
             find . -name '*.rej'
             exit 1
           fi
+
+      - name: Patch SUSFS hook points (kompatibel kernel 4.19)
+        run: |
+          cd "$KDIR"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, sys
+
+          # generic_fillattr: deklarasi di file scope, pemanggilan tetap di dalam fungsi.
+          p = Path("fs/stat.c")
+          s = p.read_text()
+          hook_decl = "#ifdef CONFIG_KSU\nextern void (*susfs_kstat_hook)(struct inode *inode, struct kstat *stat);\n#endif\n\n"
+          if "susfs_kstat_hook" not in s:
+              fn = "void generic_fillattr(struct inode *inode, struct kstat *stat)\n{"
+              if s.count(fn) != 1:
+                  sys.exit("ERROR: definisi generic_fillattr tidak ditemukan secara unik")
+              s = s.replace(fn, hook_decl + fn, 1)
+              anchor = "\tif (IS_AUTOMOUNT(inode))\n\t\tstat->attributes |= STATX_ATTR_AUTOMOUNT;\n}"
+              if s.count(anchor) != 1:
+                  sys.exit("ERROR: akhir generic_fillattr tidak cocok; stat.c tidak diubah lebih lanjut")
+              call = ("\tif (IS_AUTOMOUNT(inode))\n\t\tstat->attributes |= STATX_ATTR_AUTOMOUNT;\n"
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (unlikely(susfs_kstat_hook))\n"
+                      "\t\tsusfs_kstat_hook(inode, stat);\n"
+                      "#endif\n}")
+              s = s.replace(anchor, call, 1)
+              p.write_text(s)
+              print("OK: susfs_kstat_hook dipasang di dalam generic_fillattr")
+          else:
+              if "susfs_kstat_hook(inode, stat);" not in s:
+                  sys.exit("ERROR: ditemukan deklarasi/referensi kstat parsial; periksa fs/stat.c")
+              print("INFO: susfs_kstat_hook sudah ada; tidak disisipkan ulang")
+
+          # uname hook hanya berlaku untuk struct new_utsname di syscall newuname.
+          p = Path("kernel/sys.c")
+          s = p.read_text()
+          if "susfs_uname_hook" not in s:
+              fn = "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)"
+              if s.count(fn) != 1:
+                  sys.exit("ERROR: syscall newuname tidak ditemukan secara unik")
+              decl = "#ifdef CONFIG_KSU\nextern void (*susfs_uname_hook)(struct new_utsname *tmp);\n#endif\n\n"
+              s = s.replace(fn, decl + fn, 1)
+              start = s.index(fn)
+              end = s.find("\n}", start)
+              if end < 0:
+                  sys.exit("ERROR: batas fungsi newuname tidak ditemukan")
+              body = s[start:end]
+              anchor = "\tup_read(&uts_sem);"
+              if body.count(anchor) != 1:
+                  sys.exit("ERROR: titik up_read di newuname tidak cocok")
+              body = body.replace(anchor, anchor +
+                  "\n#ifdef CONFIG_KSU\n"
+                  "\tif (unlikely(susfs_uname_hook))\n"
+                  "\t\tsusfs_uname_hook(&tmp);\n"
+                  "#endif", 1)
+              s = s[:start] + body + s[end:]
+              p.write_text(s)
+              print("OK: susfs_uname_hook hanya dipasang di newuname")
+          else:
+              if s.count("susfs_uname_hook(&tmp);") != 1:
+                  sys.exit("ERROR: hook uname sudah ada tetapi jumlah/lokasinya tidak aman")
+              print("INFO: susfs_uname_hook sudah ada; tidak disisipkan ulang")
+
+          # Guard: pastikan kedua pemanggilan berada di fungsi yang dimaksud.
+          stat = Path("fs/stat.c").read_text()
+          sysc = Path("kernel/sys.c").read_text()
+          a = stat.index("void generic_fillattr(")
+          b = stat.index("EXPORT_SYMBOL(generic_fillattr)", a)
+          if "susfs_kstat_hook(inode, stat);" not in stat[a:b]:
+              sys.exit("ERROR: pemanggilan kstat berada di luar generic_fillattr")
+          a = sysc.index("SYSCALL_DEFINE1(newuname,")
+          b = sysc.find("\n}", a)
+          if "susfs_uname_hook(&tmp);" not in sysc[a:b]:
+              sys.exit("ERROR: pemanggilan uname tidak berada di newuname")
+          print("VERIFIED: lokasi hook SUSFS aman untuk proses Kbuild")
+          PY
 
       - name: Diagnostik hook SUSFS di source
         run: |
