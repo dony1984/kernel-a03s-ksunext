@@ -23,6 +23,10 @@ on:
         description: "Nama file Module.symvers pembanding di Release (WAJIB ada)"
         required: true
         default: "Module.symvers.baseline"
+      susfs_spoof_uname:
+        description: "Aktifkan fitur SUSFS spoof uname. Default mati karena hook-nya gagal dikompilasi di kernel/sys.c"
+        type: boolean
+        default: false
       allow_crc_change:
         description: "true = CRC simbol yang berubah hanya jadi peringatan (build tetap lanjut). Default false = build gagal"
         type: boolean
@@ -165,6 +169,16 @@ jobs:
             exit 1
           fi
 
+      - name: Diagnostik hook SUSFS di source
+        run: |
+          cd "$KDIR"
+          echo "--- baris susfs di kernel/sys.c ---"
+          grep -n "susfs" kernel/sys.c || echo "(tidak ada)"
+          echo "--- konteks susfs_uname_hook di kernel/sys.c ---"
+          grep -n -B14 -A3 "susfs_uname_hook" kernel/sys.c | head -n 90 || true
+          echo "--- file yang menyebut susfs_ di luar drivers/kernelsu ---"
+          grep -rln "susfs_" --include='*.c' --include='*.h' fs kernel include drivers/input security 2>/dev/null | head -n 30 || true
+
       - name: Hide KernelSU struct seccomp change from modversions
         run: |
           # KernelSU Next menambah field filter_count ke struct seccomp. Teks struct yang
@@ -206,6 +220,7 @@ jobs:
           SUSFS: "true"
           SYMBASE: ${{ inputs.symvers_baseline }}
           ALLOW_CRC: ${{ inputs.allow_crc_change }}
+          SPOOF_UNAME: ${{ inputs.susfs_spoof_uname }}
         run: |
           cd "$KDIR"
           rm -rf out
@@ -246,7 +261,12 @@ jobs:
             fi
           fi
 
-          SUSFS_OPTS="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP"
+          SUSFS_OPTS="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP"
+          if [ "$SPOOF_UNAME" = "true" ]; then
+            SUSFS_OPTS="$SUSFS_OPTS KSU_SUSFS_SPOOF_UNAME"
+          else
+            "${CFG[@]}" -d KSU_SUSFS_SPOOF_UNAME
+          fi
           if [ "$SUSFS" = "true" ]; then
             if [ "$WITH_KSU" != "true" ]; then
               echo "::error::susfs butuh with_ksu dicentang"
