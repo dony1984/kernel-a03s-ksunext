@@ -27,6 +27,14 @@ on:
         description: "Aktifkan fitur SUSFS spoof uname. Default mati karena hook-nya gagal dikompilasi di kernel/sys.c"
         type: boolean
         default: false
+      susfs_enable_log:
+        description: "Aktifkan log SUSFS di kernel (untuk debug). Default mati supaya tidak ada jejak 'susfs' di log kernel"
+        type: boolean
+        default: false
+      susfs_sus_path:
+        description: "Aktifkan fitur SUSFS sus_path (sembunyikan path tertentu dari stat/readdir via perintah ksu_susfs saat runtime). Kconfig upstream menandainya 'not recommended' -- tetap opt-in"
+        type: boolean
+        default: true
       susfs_extra_features:
         description: "Aktifkan fitur SUSFS tambahan (open redirect, sus map, spoof cmdline). Default mati sampai inti terbukti stabil"
         type: boolean
@@ -339,6 +347,8 @@ jobs:
           ALLOW_CRC: ${{ inputs.allow_crc_change }}
           SPOOF_UNAME: ${{ inputs.susfs_spoof_uname }}
           SUSFS_EXTRA: ${{ inputs.susfs_extra_features }}
+          SUSFS_PATH_ON: ${{ inputs.susfs_sus_path }}
+          SUSFS_LOG: ${{ inputs.susfs_enable_log }}
         run: |
           cd "$KDIR"
           rm -rf out
@@ -379,9 +389,19 @@ jobs:
             fi
           fi
 
-          # Inti: hide mount, kstat, try_umount, sembunyikan simbol. Opsi lain default MATI.
-          SUSFS_ON="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_ENABLE_LOG"
-          SUSFS_OFF="KSU_SUSFS_SUS_PATH"
+          # Inti: hide mount, kstat, try_umount, sembunyikan simbol. Log dan opsi lain default MATI.
+          SUSFS_ON="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"
+          SUSFS_OFF=""
+          if [ "$SUSFS_PATH_ON" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_SUS_PATH"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_SUS_PATH"
+          fi
+          if [ "$SUSFS_LOG" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_ENABLE_LOG"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_ENABLE_LOG"
+          fi
           if [ "$SPOOF_UNAME" = "true" ]; then
             SUSFS_ON="$SUSFS_ON KSU_SUSFS_SPOOF_UNAME"
           else
@@ -497,6 +517,12 @@ jobs:
           if [ "$SUSFS" = "true" ]; then
             echo "=== Opsi SUSFS setelah olddefconfig ==="
             grep -E "^(# )?CONFIG_KSU_SUSFS" out/.config || true
+            echo "--- Status SUS_PATH secara eksplisit ---"
+            if grep -q "^CONFIG_KSU_SUSFS_SUS_PATH=y" out/.config; then
+              echo "SUS_PATH: AKTIF"
+            else
+              echo "SUS_PATH: MATI"
+            fi
             grep -q '^CONFIG_KSU_SUSFS=y' out/.config || {
               echo "::error::CONFIG_KSU_SUSFS tidak aktif setelah olddefconfig (Kconfig fork tidak dikenali?)"
               exit 1
