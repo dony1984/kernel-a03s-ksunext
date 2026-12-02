@@ -1,4 +1,4 @@
-name: Build Samsung A03s Kernel (KSUN + SUSFS)
+name: Build Samsung A03s Kernel (KSUN + SUSFS V2)
 
 on:
   workflow_dispatch:
@@ -150,6 +150,41 @@ jobs:
           grep -n kernelsu drivers/Makefile drivers/Kconfig
           echo "--- opsi Kconfig KernelSU ---"
           grep -rn "^config KSU" drivers/kernelsu/Kconfig || true
+
+      - name: Tutup kebocoran log selinux_hide (logcat leak)
+        run: |
+          cd "$KDIR"
+          F=drivers/kernelsu/feature/selinux_hide.c
+          if [ ! -f "$F" ]; then
+            echo "::warning::$F tidak ditemukan, dilewati"
+          else
+            python3 - "$F" <<'PY2'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          # 4 baris pr_info_ratelimited() di fitur SELinux Hide KernelSU yang mencetak
+          # context/tipe/aturan yang disembunyikan (ksu, ksu_file, magisk, lsposed_file, dst)
+          # langsung ke kernel log / logcat -- inilah penyebab "Logcat direct hit" di Duck
+          # Detector. Fungsi hide-nya sendiri TIDAK diubah, hanya baris log-nya yang dicabut.
+          targets = [
+              '            pr_info_ratelimited("selinux_hide: blocked context: %.40s\\n", kbuf);\n',
+              '        pr_info_ratelimited("selinux_hide: attr/current blocked: %.40s\\n", kbuf);\n',
+              '    pr_info_ratelimited("selinux_hide: track type: :%s:\\n", name);\n',
+              '    pr_info_ratelimited("selinux_hide: track rule: :%s: -> :%s:\\n", src, tgt);\n',
+          ]
+          n = 0
+          for t in targets:
+              if s.count(t) == 1:
+                  s = s.replace(t, '')
+                  n += 1
+              else:
+                  print(f"::warning::pola tidak ketemu persis 1x (ditemukan {s.count(t)}x), dilewati: {t.strip()[:60]}")
+          open(p, 'w').write(s)
+          print(f"selinux_hide.c: {n}/{len(targets)} baris log dihapus")
+          PY2
+            echo "--- sisa baris pr_info 'blocked'/'track' (harus kosong) ---"
+            grep -n "pr_info.*blocked\|pr_info.*track" "$F" || echo "(bersih)"
+          fi
 
       - name: Apply syscall hook patches (manual hook)
         run: |
