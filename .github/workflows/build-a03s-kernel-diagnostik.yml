@@ -1,0 +1,668 @@
+name: Build Samsung A03s Kernel (KSUN + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis source di GitHub Releases"
+        required: true
+        default: "source-v1"
+      archive_name:
+        description: "Nama file arsip source di Release"
+        required: true
+        default: "Kernel.tar.gz"
+      defconfig:
+        description: "Nama defconfig target"
+        required: true
+        default: "a03s_defconfig"
+      rom_config:
+        description: "Nama file config kernel ROM di Release yang sama (mis. config_rom.txt). Kosong = pakai defconfig"
+        required: false
+        default: "config_rom.txt"
+      symvers_baseline:
+        description: "Nama file Module.symvers pembanding di Release (WAJIB ada)"
+        required: true
+        default: "Module.symvers.baseline"
+      susfs_spoof_uname:
+        description: "Aktifkan fitur SUSFS spoof uname. Default mati karena hook-nya gagal dikompilasi di kernel/sys.c"
+        type: boolean
+        default: false
+      susfs_enable_log:
+        description: "Aktifkan log SUSFS di kernel (untuk debug). Default mati supaya tidak ada jejak 'susfs' di log kernel"
+        type: boolean
+        default: false
+      susfs_sus_path:
+        description: "Aktifkan fitur SUSFS sus_path (sembunyikan path tertentu dari stat/readdir via perintah ksu_susfs saat runtime). Kconfig upstream menandainya 'not recommended' -- tetap opt-in"
+        type: boolean
+        default: true
+      susfs_extra_features:
+        description: "Aktifkan fitur SUSFS tambahan (open redirect, sus map, spoof cmdline). Default mati sampai inti terbukti stabil"
+        type: boolean
+        default: false
+      allow_crc_change:
+        description: "true = CRC simbol yang berubah hanya jadi peringatan (build tetap lanjut). Default false = build gagal"
+        type: boolean
+        default: false
+      clang_ref:
+        description: "Branch AOSP prebuilts yang memuat clang-r383902"
+        required: true
+        default: "android11-release"
+      localversion:
+        description: "Akhiran versi kernel (CONFIG_LOCALVERSION), harus sama dengan vermagic modul vendor. Kosongkan untuk tidak mengubah."
+        required: false
+        default: "-27193134-abA037FXXS5CWK1"
+
+jobs:
+  build:
+    # 22.04 dipilih supaya fallback clang-11 dari apt tersedia
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash   # bash -eo pipefail, jadi kegagalan di pipe tidak tersembunyi
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git libssl-dev \
+            libelf-dev dwarves python3 python-is-python3 zip unzip \
+            lz4 xz-utils zstd ca-certificates file patch \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
+
+      - name: Download and extract kernel source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          FILE: ${{ inputs.archive_name }}
+          ROMCFG: ${{ inputs.rom_config }}
+          SYMBASE: ${{ inputs.symvers_baseline }}
+        run: |
+          mkdir -p archive_tmp kernel_src
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$FILE" -D archive_tmp
+          if [ -n "$ROMCFG" ]; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ROMCFG" -D archive_tmp
+            ls -l "archive_tmp/$ROMCFG"
+          fi
+          if [ -n "$SYMBASE" ]; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$SYMBASE" -D archive_tmp
+            ls -l "archive_tmp/$SYMBASE"
+          fi
+          tar -xf "archive_tmp/$FILE" -C kernel_src
+          chmod -R u+w kernel_src
+
+          # Cari root source (folder yang punya arch/arm64), jaga-jaga kalau arsip punya folder induk
+          ARCHDIR=$(find kernel_src -maxdepth 4 -type d -path '*/arch/arm64' \
+            | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$ARCHDIR" ]; then
+            echo "::error::arch/arm64 tidak ditemukan di arsip source"
+            exit 1
+          fi
+          KDIR=$(realpath "$ARCHDIR/../..")
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "Root source: $KDIR"
+          ls "$KDIR" | head -n 40
+
+      - name: Setup Clang r383902 (fallback clang-11)
+        env:
+          CLANG_REF: ${{ inputs.clang_ref }}
+        run: |
+          CLANG_BIN=""
+          if git clone --depth=1 --filter=blob:none --sparse -b "$CLANG_REF" \
+               https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang_pb \
+             && (cd clang_pb && git sparse-checkout set clang-r383902) \
+             && "$PWD/clang_pb/clang-r383902/bin/clang" --version >/dev/null 2>&1; then
+            CLANG_BIN="$PWD/clang_pb/clang-r383902/bin"
+            echo "Memakai AOSP clang-r383902"
+          else
+            echo "::warning::clang-r383902 gagal diambil/dijalankan, fallback ke clang-11 dari apt"
+            sudo apt-get install -y --no-install-recommends clang-11 lld-11 llvm-11
+            CLANG_BIN=/usr/lib/llvm-11/bin
+          fi
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          "$CLANG_BIN/clang" --version
+          aarch64-linux-gnu-gcc --version | head -n 1
+
+      - name: Setup KernelSU Next
+        env:
+          KSU_ARG: "legacy"
+          SUSFS: "true"
+        run: |
+          cd "$KDIR"
+          if [ "$SUSFS" = "true" ]; then
+            # Fork pihak ketiga: kode ini berjalan di dalam kernel dengan hak root.
+            echo "::warning::SUSFS aktif: memakai fork pihak ketiga Youffx/KernelSU-Next (legacy-susfs)"
+            SETUP_URL="https://raw.githubusercontent.com/Youffx/KernelSU-Next/legacy-susfs/kernel/setup.sh"
+            SETUP_ARG="legacy-susfs"
+          else
+            SETUP_URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh"
+            SETUP_ARG="$KSU_ARG"
+          fi
+          curl -LSs "$SETUP_URL" | bash -s "$SETUP_ARG"
+
+          echo "--- commit KernelSU yang terpasang ---"
+          git -C KernelSU-Next log -1 --format='%H %s' 2>/dev/null | tee "$GITHUB_WORKSPACE/ksu_info.txt" || true
+          ls drivers/kernelsu/susfs 2>/dev/null | head -n 30 || true
+
+          ls -la drivers/kernelsu
+          grep -n kernelsu drivers/Makefile drivers/Kconfig
+          echo "--- opsi Kconfig KernelSU ---"
+          grep -rn "^config KSU" drivers/kernelsu/Kconfig || true
+
+      - name: Apply syscall hook patches (manual hook)
+        run: |
+          cd "$KDIR"
+          curl -LSs "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/mainline/Patches/syscall_hook_patches.sh" \
+            -o "$GITHUB_WORKSPACE/syscall_hook_patches.sh"
+
+          set +e
+          bash "$GITHUB_WORKSPACE/syscall_hook_patches.sh" 2>&1 | tee "$GITHUB_WORKSPACE/hook.log"
+          HOOK_RC=${PIPESTATUS[0]}
+          set -e
+          echo "syscall_hook_patches.sh exit code: $HOOK_RC"
+
+          # Verifikasi: hook KernelSU harus benar-benar ada di file inti
+          MISSING=0
+          for f in fs/exec.c fs/open.c fs/read_write.c fs/stat.c; do
+            c=$(grep -c "ksu_" "$f" || true)
+            echo "$f: $c referensi ksu_"
+            [ "$c" -gt 0 ] || MISSING=1
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "::error::Hook KernelSU tidak terpasang utuh. Lihat hook.log."
+            exit 1
+          fi
+
+          if find . -name '*.rej' | grep -q .; then
+            echo "::error::Ada hunk patch yang gagal (*.rej):"
+            find . -name '*.rej'
+            exit 1
+          fi
+
+      - name: Pasang hook SUSFS di tempat yang benar
+        run: |
+          # Kbuild fork menyisipkan hook SUSFS dengan sed yang salah tempat di source ini:
+          #  - fs/stat.c: hook jatuh SETELAH penutup fungsi (di luar fungsi) -> syntax error
+          #  - kernel/sys.c: hook masuk ke 4 fungsi, hanya newuname yang benar -> type error
+          #  - fs/proc/cmdline.c: hook jatuh SESUDAH seq_printf (cmdline asli ikut bocor)
+          # Hook dipasang lebih dulu di tempat yang benar; Kbuild melihat kata kuncinya
+          # sudah ada dan melewati penyisipannya sendiri.
+          cd "$KDIR"
+          python3 - <<'PY'
+          import re, sys
+
+          def read(p):
+              return open(p, errors='ignore').read()
+
+          def write(p, s):
+              open(p, 'w').write(s)
+
+          errors = []
+
+          # ---------- fs/stat.c : hook di akhir generic_fillattr, extern di tingkat file ----------
+          p = 'fs/stat.c'
+          s = read(p)
+          if 'susfs_kstat_hook' in s:
+              print(p, ': sudah ada susfs_kstat_hook, tidak diubah')
+          else:
+              m = re.search(r'(void generic_fillattr\(struct inode \*inode, struct kstat \*stat\)\n\{\n.*?\n)(\}\n)', s, re.S)
+              if not m:
+                  errors.append('generic_fillattr tidak ditemukan di fs/stat.c')
+              else:
+                  hook = ('#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+                          '\tif (unlikely(susfs_kstat_hook))\n'
+                          '\t\tsusfs_kstat_hook(inode, stat);\n'
+                          '#endif\n')
+                  s = s[:m.end(1)] + hook + s[m.start(2):]
+                  decl = ('#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+                          'extern void (*susfs_kstat_hook)(struct inode *inode, struct kstat *stat);\n'
+                          '#endif\n\n')
+                  i = s.index('void generic_fillattr(struct inode *inode, struct kstat *stat)\n')
+                  # sisipkan sebelum komentar kernel-doc yang mendahului fungsi, bila ada
+                  j = s.rfind('/**', 0, i)
+                  k = i if (j == -1 or '*/' not in s[j:i] or s[j:i].count('/**') > 1) else j
+                  if j != -1 and s.find('*/', j) != -1 and s.find('*/', j) < i and s[s.find('*/', j)+2:i].strip() == '':
+                      k = j
+                  s = s[:k] + decl + s[k:]
+                  write(p, s)
+                  print(p, ': hook kstat dipasang di dalam generic_fillattr')
+
+          # ---------- kernel/sys.c : hook hanya di newuname ----------
+          p = 'kernel/sys.c'
+          s = read(p)
+          if 'susfs_uname_hook' in s:
+              print(p, ': sudah ada susfs_uname_hook, tidak diubah')
+          else:
+              m = re.search(r'SYSCALL_DEFINE1\(newuname, struct new_utsname __user \*, name\)\n\{\n(.*?)\n\}\n', s, re.S)
+              if not m:
+                  errors.append('SYSCALL_DEFINE1(newuname) tidak ditemukan di kernel/sys.c')
+              else:
+                  body = m.group(1)
+                  if 'struct new_utsname tmp;' not in body or '\tup_read(&uts_sem);\n' not in body:
+                      errors.append('badan newuname tidak sesuai dugaan (tmp / up_read)')
+                  else:
+                      hook = ('\tup_read(&uts_sem);\n'
+                              '#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n'
+                              '\tif (unlikely(susfs_uname_hook))\n'
+                              '\t\tsusfs_uname_hook(&tmp);\n'
+                              '#endif\n')
+                      nb = body.replace('\tup_read(&uts_sem);\n', hook, 1)
+                      s = s[:m.start(1)] + nb + s[m.end(1):]
+                      decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n'
+                              'extern void (*susfs_uname_hook)(struct new_utsname *tmp);\n'
+                              '#endif\n\n')
+                      i = s.index('SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n')
+                      s = s[:i] + decl + s[i:]
+                      write(p, s)
+                      print(p, ': hook uname dipasang hanya di newuname')
+
+          # ---------- fs/proc/cmdline.c : hook SEBELUM seq_printf ----------
+          p = 'fs/proc/cmdline.c'
+          s = read(p)
+          if 'susfs_cmdline_hook' in s:
+              print(p, ': sudah ada susfs_cmdline_hook, tidak diubah')
+          else:
+              m = re.search(r'static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\n\{\n(.*?)\n\}\n', s, re.S)
+              line = '\tseq_printf(m, "%s\\n", saved_command_line);\n'
+              if not m or line not in m.group(1) + '\n':
+                  print('::warning::cmdline_proc_show tidak sesuai dugaan; hook cmdline dilewati (fitur spoof cmdline tidak akan berfungsi)')
+              else:
+                  hook = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                          '\tif (unlikely(susfs_cmdline_hook)) {\n'
+                          '\t\tsusfs_cmdline_hook(m);\n'
+                          '\t\treturn 0;\n'
+                          '\t}\n'
+                          '#endif\n')
+                  body = m.group(1) + '\n'
+                  nb = body.replace(line, hook + line, 1)[:-1]
+                  s = s[:m.start(1)] + nb + s[m.end(1):]
+                  decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                          'extern void (*susfs_cmdline_hook)(struct seq_file *m);\n'
+                          '#endif\n\n')
+                  i = s.index('static int cmdline_proc_show(struct seq_file *m, void *v)\n')
+                  s = s[:i] + decl + s[i:]
+                  write(p, s)
+                  print(p, ': hook cmdline dipasang sebelum seq_printf')
+
+          if errors:
+              for e in errors:
+                  print('::error::' + e)
+              sys.exit(1)
+          PY
+          echo "--- bukti: jumlah susfs_uname_hook di sys.c (harus 3 baris: extern, if, panggilan) ---"
+          grep -c "susfs_uname_hook" kernel/sys.c
+
+      - name: Diagnostik hook SUSFS di source
+        run: |
+          cd "$KDIR"
+          echo "--- baris susfs di kernel/sys.c ---"
+          grep -n "susfs" kernel/sys.c || echo "(tidak ada)"
+          echo "--- konteks susfs_uname_hook di kernel/sys.c ---"
+          grep -n -B14 -A3 "susfs_uname_hook" kernel/sys.c | head -n 90 || true
+          echo "--- file yang menyebut susfs_ di luar drivers/kernelsu ---"
+          grep -rln "susfs_" --include='*.c' --include='*.h' fs kernel include drivers/input security 2>/dev/null | head -n 30 || true
+
+      - name: Hide KernelSU struct seccomp change from modversions
+        run: |
+          # KernelSU Next menambah field filter_count ke struct seccomp. Teks struct yang
+          # berubah mengubah CRC simbol (modversions) sehingga modul vendor ditolak.
+          # Field disisipkan lebih dulu, disembunyikan dari genksyms; tata letak memori
+          # tidak berubah karena field 4 byte itu menempati padding setelah "int mode;".
+          cd "$KDIR"
+          python3 - <<'PY'
+          import re, sys
+          p = 'include/linux/seccomp.h'
+          s = open(p).read()
+          if 'filter_count' in s:
+              print('filter_count sudah ada di seccomp.h, tidak diubah')
+              sys.exit(0)
+          done = False
+          for m in re.finditer(r'struct seccomp \{\n(.*?)\n\};', s, re.S):
+              body = m.group(1)
+              if 'int mode;' in body:
+                  new = body.replace('int mode;', 'int mode;\n#ifndef __GENKSYMS__\n\tatomic_t filter_count;\n#endif', 1)
+                  s = s[:m.start(1)] + new + s[m.end(1):]
+                  done = True
+                  break
+          if not done:
+              print('::error::struct seccomp (dengan int mode) tidak ditemukan di include/linux/seccomp.h')
+              sys.exit(1)
+          open(p, 'w').write(s)
+          print('filter_count disisipkan (disembunyikan dari genksyms)')
+          PY
+          echo "--- struct seccomp sekarang ---"
+          sed -n '/^struct seccomp {/,/^};/p' include/linux/seccomp.h
+
+      - name: Compile kernel
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          WITH_KSU: "true"
+          DISABLE_DEFEX_PROCA: "false"
+          LOCALVERSION_STR: ${{ inputs.localversion }}
+          ROMCFG: ${{ inputs.rom_config }}
+          SUSFS: "true"
+          SYMBASE: ${{ inputs.symvers_baseline }}
+          ALLOW_CRC: ${{ inputs.allow_crc_change }}
+          SPOOF_UNAME: ${{ inputs.susfs_spoof_uname }}
+          SUSFS_EXTRA: ${{ inputs.susfs_extra_features }}
+          SUSFS_PATH_ON: ${{ inputs.susfs_sus_path }}
+          SUSFS_LOG: ${{ inputs.susfs_enable_log }}
+        run: |
+          cd "$KDIR"
+          rm -rf out
+          mkdir -p out
+
+          # Sesuai README_Kernel.txt Samsung
+          export ANDROID_MAJOR_VERSION=r
+          export ARCH=arm64
+
+          MAKE_ARGS=(
+            O=out ARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            KCFLAGS=-Wno-error
+            CONFIG_SECTION_MISMATCH_WARN_ONLY=y
+          )
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+
+          # Pakai config kernel ROM/stock sebagai dasar (supaya cocok dengan modul vendor)
+          if [ -n "$ROMCFG" ]; then
+            cp out/.config out/.config.defconfig_asli
+            cp "$GITHUB_WORKSPACE/archive_tmp/$ROMCFG" out/.config
+            echo "Memakai $ROMCFG sebagai .config dasar"
+          fi
+
+          # Driver GPU/MTK TIDAK disentuh. Hanya opsi di bawah yang diubah.
+          CFG=(bash scripts/config --file out/.config)
+
+          if [ "$WITH_KSU" = "true" ]; then
+            "${CFG[@]}" -e KSU
+            if grep -q "config KSU_MANUAL_HOOK" drivers/kernelsu/Kconfig; then
+              "${CFG[@]}" -e KSU_MANUAL_HOOK
+            else
+              echo "::warning::KSU_MANUAL_HOOK tidak ada di Kconfig KernelSU ini, dilewati"
+            fi
+          fi
+
+          # Inti: hide mount, kstat, try_umount, sembunyikan simbol. Log dan opsi lain default MATI.
+          SUSFS_ON="KSU_SUSFS KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"
+          SUSFS_OFF=""
+          if [ "$SUSFS_PATH_ON" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_SUS_PATH"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_SUS_PATH"
+          fi
+          if [ "$SUSFS_LOG" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_ENABLE_LOG"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_ENABLE_LOG"
+          fi
+          if [ "$SPOOF_UNAME" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_SPOOF_UNAME"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_SPOOF_UNAME"
+          fi
+          if [ "$SUSFS_EXTRA" = "true" ]; then
+            SUSFS_ON="$SUSFS_ON KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG"
+          else
+            SUSFS_OFF="$SUSFS_OFF KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG"
+          fi
+          if [ "$SUSFS" = "true" ]; then
+            if [ "$WITH_KSU" != "true" ]; then
+              echo "::error::susfs butuh with_ksu dicentang"
+              exit 1
+            fi
+            "${CFG[@]}" -d KSU_KPROBES_HOOK -d KSU_DEBUG
+            for o in $SUSFS_ON; do
+              if grep -rqE "^config $o\\b" --include='Kconfig*' drivers/kernelsu/; then
+                "${CFG[@]}" -e "$o"
+              else
+                echo "::warning::$o tidak ada di Kconfig KernelSU ini, dilewati"
+              fi
+            done
+            for o in $SUSFS_OFF; do
+              if grep -rqE "^config $o\\b" --include='Kconfig*' drivers/kernelsu/; then
+                "${CFG[@]}" -d "$o"
+              fi
+            done
+          fi
+
+          if [ "$DISABLE_DEFEX_PROCA" = "true" ]; then
+            "${CFG[@]}" -d SECURITY_DEFEX -d PROCA
+          fi
+
+          # Samakan versi kernel dengan vermagic modul vendor (wmt_*.ko, wlan_*.ko)
+          if [ -n "$LOCALVERSION_STR" ]; then
+            "${CFG[@]}" --set-str LOCALVERSION "$LOCALVERSION_STR" -d LOCALVERSION_AUTO
+          fi
+
+          echo "DEFEX sebelum olddefconfig: $(grep -E 'SECURITY_DEFEX' out/.config || echo 'tidak ada')"
+          make "${MAKE_ARGS[@]}" olddefconfig
+          echo "DEFEX sesudah olddefconfig: $(grep -E 'SECURITY_DEFEX' out/.config || echo 'tidak ada')"
+
+          # Diagnostik: kenapa DEFEX bisa hilang saat KernelSU aktif
+          if [ "$WITH_KSU" = "true" ]; then
+            echo "=== Diagnostik DEFEX ==="
+            DK=$(find security -name 'Kconfig*' -path '*defex*' | head -n1)
+            echo "Kconfig DEFEX: $DK"
+            [ -n "$DK" ] && sed -n '1,60p' "$DK" || true
+            echo "--- 'DEFEX' di KernelSU / hook ---"
+            grep -rn "DEFEX" drivers/kernelsu KernelSU-Next 2>/dev/null | head -n 20 || true
+            echo "--- 'KSU' di security/samsung ---"
+            grep -rn "KSU" security/samsung 2>/dev/null | head -n 20 || true
+            echo "--- 'defex' di hook.log ---"
+            grep -in "defex" "$GITHUB_WORKSPACE/hook.log" 2>/dev/null | head -n 20 || true
+          fi
+
+          # Penjaga: config akhir tidak boleh menyimpang dari config ROM
+          # (kecuali KSU, localversion, linker, dan DEFEX/PROCA bila sengaja dimatikan)
+          if [ -n "$ROMCFG" ]; then
+            python3 - <<'PY'
+          import os, re, sys
+          def load(p):
+              d = {}
+              for l in open(p, errors='ignore'):
+                  l = l.rstrip('\n')
+                  m = re.match(r'^(CONFIG_\w+)=(.*)$', l)
+                  if m:
+                      d[m.group(1)] = m.group(2)
+                      continue
+                  m = re.match(r'^# (CONFIG_\w+) is not set$', l)
+                  if m:
+                      d[m.group(1)] = 'n'
+              return d
+          a = load(os.path.join(os.environ['GITHUB_WORKSPACE'], 'archive_tmp', os.environ['ROMCFG']))
+          b = load('out/.config')
+          allow_prefix = ('CONFIG_KSU', 'CONFIG_LOCALVERSION')
+          allow = {'CONFIG_LD_IS_LLD', 'CONFIG_LTO_CLANG', 'CONFIG_TOOLS_SUPPORT_RELR'}
+          if os.environ.get('DISABLE_DEFEX_PROCA') == 'true':
+              allow |= {'CONFIG_SECURITY_DEFEX', 'CONFIG_DEFEX_KERNEL_ONLY', 'CONFIG_PROCA'}
+          bad = []
+          for k in sorted(set(a) | set(b)):
+              if a.get(k) != b.get(k) and k not in allow and not k.startswith(allow_prefix):
+                  bad.append(f"{k}: ROM={a.get(k)} | build={b.get(k)}")
+          print("DISABLE_DEFEX_PROCA =", os.environ.get('DISABLE_DEFEX_PROCA'))
+          print("CONFIG_SECURITY_DEFEX di build:", b.get('CONFIG_SECURITY_DEFEX'), "| di ROM:", a.get('CONFIG_SECURITY_DEFEX'))
+          if bad:
+              print("::error::Config build menyimpang dari config ROM:")
+              print("\n".join(bad))
+              sys.exit(1)
+          print("Config build sesuai config ROM (selain perbedaan yang diizinkan)")
+          PY
+          fi
+
+          echo "=== Config penting (setelah olddefconfig) ==="
+          grep -E "^(# )?CONFIG_(KSU|SECURITY_DEFEX|PROCA)" out/.config || true
+          grep -E "MANUAL_HOOK" out/.config || true
+          echo "=== Config yang membentuk vermagic (stock: SMP preempt mod_unload modversions) ==="
+          for c in SMP PREEMPT MODULE_UNLOAD MODVERSIONS MODULES; do
+            if grep -q "^CONFIG_$c=y" out/.config; then
+              echo "CONFIG_$c=y"
+            else
+              echo "::warning::CONFIG_$c tidak aktif, vermagic bisa tidak cocok dengan modul vendor"
+            fi
+          done
+          grep -E "^CONFIG_LOCALVERSION" out/.config || true
+          echo "=== Versi driver GPU: config vs folder di source ==="
+          grep -E "^CONFIG_MTK_GPU_VERSION" out/.config || true
+          ls -d drivers/gpu/mediatek/gpu_rgx/*/ 2>/dev/null || true
+          echo "=== Config GPU (harus tetap seperti defconfig asli) ==="
+          grep -iE "CONFIG_.*GPU" out/.config | head -n 30 || true
+
+          if [ "$SUSFS" = "true" ]; then
+            echo "=== Opsi SUSFS setelah olddefconfig ==="
+            grep -E "^(# )?CONFIG_KSU_SUSFS" out/.config || true
+            echo "--- Status SUS_PATH secara eksplisit ---"
+            if grep -q "^CONFIG_KSU_SUSFS_SUS_PATH=y" out/.config; then
+              echo "SUS_PATH: AKTIF"
+            else
+              echo "SUS_PATH: MATI"
+            fi
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || {
+              echo "::error::CONFIG_KSU_SUSFS tidak aktif setelah olddefconfig (Kconfig fork tidak dikenali?)"
+              exit 1
+            }
+          fi
+
+          if [ "$WITH_KSU" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || {
+              echo "::error::CONFIG_KSU tidak aktif setelah olddefconfig"
+              exit 1
+            }
+          fi
+
+          set +e
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" 2>&1 | tee build.log
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "=== BARIS ERROR / LINKER ==="
+            grep -niE "undefined reference|error:|ld\.lld:|multiple definition" build.log | head -n 40 || true
+            echo "=== 45 BARIS TERAKHIR BUILD.LOG ==="
+            tail -n 45 build.log
+            exit "$BUILD_RC"
+          fi
+
+          ls -lh out/arch/arm64/boot/
+          echo "Jumlah baris 'patching struct seccomp' di build.log (harus 0): $(grep -c 'patching struct seccomp' build.log || true)"
+          echo "=== Bandingkan CRC simbol dengan baseline $SYMBASE ==="
+          [ -f out/Module.symvers ] || { echo "::error::out/Module.symvers tidak ada"; exit 1; }
+          BASE="$GITHUB_WORKSPACE/archive_tmp/$SYMBASE" REPORT="$GITHUB_WORKSPACE/crc_report.txt" ALLOW_CRC="$ALLOW_CRC" python3 - <<'PY'
+          import os, sys
+          def load(p):
+              d = {}
+              for l in open(p, errors='ignore'):
+                  f = l.split()
+                  if len(f) >= 2 and f[0].startswith('0x'):
+                      d[f[1]] = f[0]
+              return d
+          a = load(os.environ['BASE'])
+          b = load('out/Module.symvers')
+          changed = sorted(k for k in a if k in b and a[k] != b[k])
+          removed = sorted(k for k in a if k not in b)
+          added = sorted(k for k in b if k not in a)
+          lines = [f"simbol baseline: {len(a)} | build ini: {len(b)} | baru: {len(added)} | hilang: {len(removed)} | CRC berubah: {len(changed)}"]
+          lines += [f"BERUBAH {k}: {a[k]} -> {b[k]}" for k in changed]
+          lines += [f"HILANG {k}" for k in removed]
+          lines += [f"BARU {k}" for k in added]
+          open(os.environ['REPORT'], 'w').write("\n".join(lines) + "\n")
+          print("\n".join(lines[:1] + lines[1:41]))
+          if changed or removed:
+              if os.environ.get('ALLOW_CRC') == 'true':
+                  print("::warning::CRC simbol berubah atau hilang, dilanjutkan karena allow_crc_change=true")
+              else:
+                  print("::error::CRC simbol berubah atau hilang (modul vendor bisa ditolak). Lihat crc_report.txt di artifact")
+                  sys.exit(1)
+          else:
+              print("Tidak ada CRC simbol yang berubah terhadap baseline")
+          PY
+
+          REL=$(cat out/include/config/kernel.release)
+          echo "kernel.release: $REL"
+          if [ -n "$LOCALVERSION_STR" ]; then
+            case "$REL" in
+              *"$LOCALVERSION_STR") echo "kernel.release cocok dengan akhiran yang diminta" ;;
+              *) echo "::error::kernel.release ($REL) tidak berakhiran $LOCALVERSION_STR"; exit 1 ;;
+            esac
+          fi
+
+      - name: Diagnostik setelah compile gagal
+        if: failure()
+        run: |
+          cd "$KDIR" || exit 0
+          echo "=== Baris KSU_NEXT / susfs di build.log ==="
+          grep -n "KSU_NEXT\|susfs" build.log | head -n 60 || true
+          echo
+          echo "=== fs/stat.c baris 30-80 ==="
+          sed -n '30,80p' fs/stat.c || true
+          echo
+          echo "=== konteks susfs di fs/stat.c ==="
+          grep -n -B4 -A6 "susfs" fs/stat.c | head -n 80 || true
+          echo
+          echo "=== konteks susfs_uname_hook di kernel/sys.c ==="
+          grep -n -B12 -A5 "susfs_uname_hook" kernel/sys.c | head -n 80 || true
+          echo
+          echo "=== Kbuild KernelSU: bagian yang menyentuh susfs / mem-patch source ==="
+          grep -n "susfs\|sed -i\|patching\|KSU_NEXT" drivers/kernelsu/Kbuild | head -n 120 || true
+          echo
+          echo "=== isi folder susfs dan penyebutan hook ==="
+          ls drivers/kernelsu/susfs 2>/dev/null | head -n 40 || true
+          grep -rn "susfs_kstat_hook\|susfs_uname_hook" drivers/kernelsu 2>/dev/null | head -n 30 || true
+
+      - name: Collect results
+        if: always()
+        run: |
+          mkdir -p result/dtb
+          cd "$KDIR" 2>/dev/null || exit 0
+          cp out/arch/arm64/boot/Image* "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+          cp out/.config "$GITHUB_WORKSPACE/result/config_used" 2>/dev/null || true
+          cp out/Module.symvers "$GITHUB_WORKSPACE/result/Module.symvers" 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/crc_report.txt" "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/ksu_info.txt" "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+
+          # Berkas debug (kecil) supaya bisa diunggah langsung untuk dianalisis
+          D="$GITHUB_WORKSPACE/result/debug"
+          mkdir -p "$D"
+          cp -L drivers/kernelsu/Kbuild "$D/Kbuild" 2>/dev/null || true
+          cp -L drivers/kernelsu/Kconfig "$D/Kconfig" 2>/dev/null || true
+          cp -rL drivers/kernelsu/susfs "$D/susfs" 2>/dev/null || true
+
+          # Ambil SELURUH source driver KernelSU (termasuk selinux/rules.c, selinux/sepolicy.c,
+          # selinux/selinux.c, feature/selinux_hide.c, core_hook.c) untuk dianalisis aturan
+          # sepolicy yang disuntikkan ke policy SELinux live -- dipakai untuk membedah akar
+          # masalah "xxksu SELinuxFS same-FD transaction-state anomaly".
+          cp -rL drivers/kernelsu "$D/kernelsu_src_full" 2>/dev/null || true
+          find drivers/kernelsu -name '*.git*' -prune -o -type f -print > "$D/kernelsu_src_filelist.txt" 2>/dev/null || true
+
+          cp fs/stat.c "$D/stat.c.setelah_build" 2>/dev/null || true
+          cp kernel/sys.c "$D/sys.c.setelah_build" 2>/dev/null || true
+          ls -la drivers/kernelsu/ > "$D/ls_drivers_kernelsu.txt" 2>/dev/null || true
+          cp out/.config.defconfig_asli "$GITHUB_WORKSPACE/result/config_defconfig_asli" 2>/dev/null || true
+          cp out/include/config/kernel.release "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+          cp build.log "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/hook.log" "$GITHUB_WORKSPACE/result/" 2>/dev/null || true
+          cp out/arch/arm64/boot/dts/mediatek/*.dtb* "$GITHUB_WORKSPACE/result/dtb/" 2>/dev/null || true
+
+          if [ -f "$GITHUB_WORKSPACE/result/kernel.release" ]; then
+            {
+              echo "### kernel.release"
+              echo '```'
+              cat "$GITHUB_WORKSPACE/result/kernel.release"
+              echo '```'
+              echo "Bandingkan dengan \`uname -r\` di HP (stock). Beda = modul vendor bisa gagal dimuat."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a03s-kernel-susfs
+          path: result/
+          if-no-files-found: warn
