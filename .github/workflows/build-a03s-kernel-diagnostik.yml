@@ -1,4 +1,4 @@
-name: Build Samsung A03s Kernel (KSUN + SUSFS V2)
+name: Build Samsung A03s Kernel (KSUN + SUSFS V3)
 
 on:
   workflow_dispatch:
@@ -35,6 +35,10 @@ on:
         description: "Aktifkan fitur SUSFS sus_path (sembunyikan path tertentu dari stat/readdir via perintah ksu_susfs saat runtime). Kconfig upstream menandainya 'not recommended' -- tetap opt-in"
         type: boolean
         default: true
+      ksu_manager_package:
+        description: "Package name manager KernelSU Next (mengunci KSU_MANAGER_PACKAGE di Kbuild agar track_throne() tidak menyusuri ulang /data/app setiap packages.list berubah -- lihat manager/throne_tracker.c). Kosongkan untuk mode default upstream (pencarian otomatis, bisa memicu penyusuran folder berulang). WAJIB cocok persis dengan package name manager yang terpasang di HP -- cek lewat Pengaturan > Aplikasi, atau 'adb shell pm list packages | grep ksun'."
+        required: false
+        default: "com.rifsxd.ksunext"
       susfs_extra_features:
         description: "Aktifkan fitur SUSFS tambahan (open redirect, sus map, spoof cmdline). Default mati sampai inti terbukti stabil"
         type: boolean
@@ -384,6 +388,7 @@ jobs:
           SUSFS_EXTRA: ${{ inputs.susfs_extra_features }}
           SUSFS_PATH_ON: ${{ inputs.susfs_sus_path }}
           SUSFS_LOG: ${{ inputs.susfs_enable_log }}
+          KSU_MGR_PKG: ${{ inputs.ksu_manager_package }}
         run: |
           cd "$KDIR"
           rm -rf out
@@ -402,6 +407,16 @@ jobs:
             KCFLAGS=-Wno-error
             CONFIG_SECTION_MISMATCH_WARN_ONLY=y
           )
+
+          # Kunci KSU_MANAGER_PACKAGE (lihat drivers/kernelsu/Kbuild) supaya track_throne()
+          # di manager/throne_tracker.c tidak menyusuri ulang /data/app setiap packages.list
+          # berubah -- menutup jalur deteksi "App PTY / permission-loophole" ala Duck Detector.
+          if [ -n "$KSU_MGR_PKG" ]; then
+            MAKE_ARGS+=(KSU_MANAGER_PACKAGE="$KSU_MGR_PKG")
+            echo "Mengunci KSU_MANAGER_PACKAGE=$KSU_MGR_PKG"
+          else
+            echo "::warning::KSU_MANAGER_PACKAGE kosong, memakai mode pencarian otomatis upstream"
+          fi
 
           make "${MAKE_ARGS[@]}" "$DEFCONFIG"
 
@@ -586,6 +601,13 @@ jobs:
 
           ls -lh out/arch/arm64/boot/
           echo "Jumlah baris 'patching struct seccomp' di build.log (harus 0): $(grep -c 'patching struct seccomp' build.log || true)"
+          if [ -n "$KSU_MGR_PKG" ]; then
+            if grep -q "KernelSU-Next Manager package name: $KSU_MGR_PKG" build.log; then
+              echo "KSU_MANAGER_PACKAGE terkonfirmasi kepakai saat build: $KSU_MGR_PKG"
+            else
+              echo "::warning::Tidak menemukan konfirmasi KSU_MANAGER_PACKAGE di build.log, cek manual"
+            fi
+          fi
           echo "=== Bandingkan CRC simbol dengan baseline $SYMBASE ==="
           [ -f out/Module.symvers ] || { echo "::error::out/Module.symvers tidak ada"; exit 1; }
           BASE="$GITHUB_WORKSPACE/archive_tmp/$SYMBASE" REPORT="$GITHUB_WORKSPACE/crc_report.txt" ALLOW_CRC="$ALLOW_CRC" python3 - <<'PY'
